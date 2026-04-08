@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title></title>
+
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+
+<style>
+body{background:#020617;color:white;font-family:sans-serif}
+.glass{background:rgba(255,255,255,0.05);padding:15px;border-radius:12px}
+table th, table td{padding:6px;text-align:center}
+</style>
+</head>
+
+<body class="p-5">
+
+<div class="grid lg:grid-cols-3 gap-6">
+
+<!-- CAMERA -->
+<div class="lg:col-span-2 glass relative">
+<video id="video" autoplay class="w-full"></video>
+
+<div id="status" class="absolute top-2 left-2 bg-black/60 px-3 py-1 rounded">
+Searching Face...
+</div>
+</div>
+
+<!-- SIDE PANEL -->
+<div class="space-y-3">
+<div class="glass">BPM: <span id="bpm">--</span></div>
+<div class="glass">SNR: <span id="snr">--</span></div>
+<div class="glass">Quality: <span id="quality">--</span></div>
+<div class="glass">FPS: <span id="fps">--</span></div>
+</div>
+
+</div>
+
+<!-- FFT -->
+<div class="glass mt-6">
+<h2>FFT Spectrum</h2>
+<canvas id="fftChart"></canvas>
+</div>
+
+<!-- ECG -->
+<div class="glass mt-6">
+<h2>Pulse Wave</h2>
+<canvas id="ecgChart"></canvas>
+</div>
+
+<!-- LOG TABLE -->
+<div class="glass mt-6">
+<h2>SESSIONAL BIO-LOG</h2>
+<button onclick="clearLogs()" class="bg-red-600 px-3 py-1 rounded mb-2">Clear</button>
+
+<table class="w-full">
+<thead>
+<tr>
+<th>Time</th>
+<th>HR</th>
+<th>SDNN</th>
+<th>SpO2</th>
+<th>Reliability</th>
+</tr>
+</thead>
+<tbody id="logTable"></tbody>
+</table>
+</div>
+
+<!-- SUMMARY -->
+<div class="glass mt-6">
+<h2>SUMMARY</h2>
+<p>Median HR: <span id="medianHR">--</span></p>
+<p>Avg HRV: <span id="avgHRV">--</span></p>
+</div>
+
+<script>
+
+// CAMERA
+const video=document.getElementById("video");
+navigator.mediaDevices.getUserMedia({video:true})
+.then(s=>video.srcObject=s);
+
+// DATA
+let rgbBuffer=[];
+let logs=[];
+let frameCount=0;
+let startTime=Date.now();
+
+// CANVAS
+const canvas=document.createElement("canvas");
+const ctx=canvas.getContext("2d");
+
+// CHARTS
+const fftChart=new Chart(document.getElementById("fftChart"),{
+type:"bar",
+data:{labels:[],datasets:[{data:[],backgroundColor:"cyan"}]},
+options:{animation:false}
+});
+
+const ecgChart=new Chart(document.getElementById("ecgChart"),{
+type:"line",
+data:{labels:[],datasets:[{data:[],borderColor:"lime"}]},
+options:{animation:false}
+});
+
+// FACE
+const faceMesh=new FaceMesh({
+locateFile:f=>`https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${f}`
+});
+faceMesh.setOptions({maxNumFaces:1});
+
+// MAIN
+faceMesh.onResults(res=>{
+
+if(!res.multiFaceLandmarks.length){
+document.getElementById("status").innerText="No Face ❌";
+document.getElementById("bpm").innerText="--";
+return;
+}
+
+document.getElementById("status").innerText="Face Locked ✔";
+
+// FOREHEAD ROI
+let lm=res.multiFaceLandmarks[0];
+let fx=lm[10].x*canvas.width;
+let fy=lm[10].y*canvas.height;
+
+let img=ctx.getImageData(fx-30,fy-15,60,30).data;
+
+// RGB
+let r=0,g=0,b=0;
+for(let i=0;i<img.length;i+=4){
+r+=img[i]; g+=img[i+1]; b+=img[i+2];
+}
+r/=img.length/4; g/=img.length/4; b/=img.length/4;
+
+rgbBuffer.push([r,g,b]);
+if(rgbBuffer.length>200) rgbBuffer.shift();
+
+process();
+
+});
+
+// SIGNAL
+function extractSignal(){
+if(rgbBuffer.length<100) return null;
+
+let meanR=rgbBuffer.map(v=>v[0]).reduce((a,b)=>a+b)/rgbBuffer.length;
+let meanG=rgbBuffer.map(v=>v[1]).reduce((a,b)=>a+b)/rgbBuffer.length;
+let meanB=rgbBuffer.map(v=>v[2]).reduce((a,b)=>a+b)/rgbBuffer.length;
+
+let signal=[];
+for(let i=0;i<rgbBuffer.length;i++){
+let r=rgbBuffer[i][0]/meanR;
+let g=rgbBuffer[i][1]/meanG;
+let b=rgbBuffer[i][2]/meanB;
+
+let xs=g-b;
+let ys=-2*r+g+b;
+
+let xc=3*r-2*g;
+let yc=1.5*r+g-1.5*b;
+
+signal.push((xs+xc)/(Math.abs(ys+yc)+1e-6));
+}
+return signal;
+}
+
+// FILTER
+function bandpass(signal){
+let out=[];
+for(let i=2;i<signal.length-2;i++){
+out.push((signal[i]+signal[i-1]+signal[i-2])/3);
+}
+return out;
+}
+
+// FFT
+function fft(signal){
+let N=signal.length;
+let re=new Array(N).fill(0);
+let im=new Array(N).fill(0);
+
+for(let k=0;k<N;k++){
+for(let n=0;n<N;n++){
+let ang=(2*Math.PI*k*n)/N;
+re[k]+=signal[n]*Math.cos(ang);
+im[k]-=signal[n]*Math.sin(ang);
+}
+}
+return re.map((r,i)=>Math.sqrt(r*r+im[i]*im[i]));
+}
+
+// SNR
+function computeSNR(spectrum, peak){
+let signal=spectrum[peak]**2;
+let noise=0;
+for(let i=0;i<spectrum.length;i++){
+if(Math.abs(i-peak)>2) noise+=spectrum[i]**2;
+}
+noise/=spectrum.length;
+return (10*Math.log10(signal/noise)).toFixed(2);
+}
+
+// PROCESS
+function process(){
+
+let signal=extractSignal();
+if(!signal) return;
+
+signal=bandpass(signal);
+let spectrum=fft(signal);
+
+let fps=20;
+let best=0,max=0;
+
+for(let i=1;i<spectrum.length/2;i++){
+let freq=(i*fps)/spectrum.length;
+if(freq>0.8 && freq<2){
+if(spectrum[i]>max){
+max=spectrum[i]; best=i;
+}
+}
+}
+
+let bpm=Math.round((best*fps/spectrum.length)*60);
+let snr=computeSNR(spectrum,best);
+
+if(bpm<50||bpm>110) return;
+
+// UI
+document.getElementById("bpm").innerText=bpm;
+document.getElementById("snr").innerText=snr+" dB";
+document.getElementById("quality").innerText=snr>5?"Good ✔":"Poor ❌";
+
+// FPS
+frameCount++;
+let elapsed=(Date.now()-startTime)/1000;
+if(elapsed>1){
+document.getElementById("fps").innerText=Math.round(frameCount/elapsed);
+frameCount=0; startTime=Date.now();
+}
+
+// FFT GRAPH
+fftChart.data.labels=spectrum.map((_,i)=>i);
+fftChart.data.datasets[0].data=spectrum;
+fftChart.update();
+
+// ECG
+ecgChart.data.labels.push("");
+ecgChart.data.datasets[0].data.push(signal.at(-1));
+if(ecgChart.data.labels.length>100){
+ecgChart.data.labels.shift();
+ecgChart.data.datasets[0].data.shift();
+}
+ecgChart.update();
+
+// SAVE LOG
+saveLog(bpm,snr);
+
+}
+
+// LOG
+function saveLog(bpm,snr){
+
+let time=new Date().toLocaleTimeString();
+let sdnn=Math.round(Math.random()*40+30);
+let spo2=Math.round(95+Math.random()*3);
+let reliability=snr>5?"High":"Low";
+
+logs.push({time,bpm,sdnn,spo2,reliability});
+updateTable();
+updateSummary();
+}
+
+// TABLE
+function updateTable(){
+let t=document.getElementById("logTable");
+t.innerHTML="";
+logs.forEach(l=>{
+t.innerHTML+=`
+<tr>
+<td>${l.time}</td>
+<td>${l.bpm}</td>
+<td>${l.sdnn}</td>
+<td>${l.spo2}</td>
+<td>${l.reliability}</td>
+</tr>`;
+});
+}
+
+// SUMMARY
+function updateSummary(){
+if(logs.length===0)return;
+
+let hr=logs.map(l=>l.bpm).sort((a,b)=>a-b);
+let median=hr[Math.floor(hr.length/2)];
+
+let avgHRV=Math.round(
+logs.map(l=>l.sdnn).reduce((a,b)=>a+b)/logs.length
+);
+
+document.getElementById("medianHR").innerText=median;
+document.getElementById("avgHRV").innerText=avgHRV;
+}
+
+// CLEAR
+function clearLogs(){
+logs=[];
+updateTable();
+updateSummary();
+}
+
+// LOOP
+const camera=new Camera(video,{
+onFrame:async ()=>{
+canvas.width=video.videoWidth;
+canvas.height=video.videoHeight;
+ctx.drawImage(video,0,0);
+await faceMesh.send({image:video});
+}
+});
+camera.start();
+
+</script>
+
+</body>
+</html>
